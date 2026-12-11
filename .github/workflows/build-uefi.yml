@@ -233,5 +233,6 @@ jobs:
             out/houji.dtb
             mu/Build/houjiPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
             mu/BootShim/BootShim.bin
-            mu/Build/**/DarwinBoot.efi
+            mu/Build/houjiPkg/DEBUG_CLANGPDB/AARCH64/DarwinBootPkg/Driver/DarwinBoot/OUTPUT/DarwinBoot.efi
+            mu/Build/houjiPkg/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi
             mu-silicium.rev
