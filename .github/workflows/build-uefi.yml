@@ -18,6 +18,19 @@ name: houji UEFI firmware (stage 1)
 #   * A device DTB is ~99 KiB gzipped (~132 KiB base64), over GitHub's 48 KB per-secret limit,
 #     so it is supplied as three gzip/base64 chunks and reassembled here.
 #
+# Stage 2 (optional): when kernel_run_id is set, a 64 MiB HOUJIESP FAT32 RAM
+# payload is assembled from a pinned CI kernel artifact plus two secrets and
+# embedded after the firmware inside the compressed ARM64 Image:
+#   * tools/make-houji-payload.py  is checked out from this fork's default branch
+#                                  (path ci-tools) and calls the unmodified
+#                                  scripts/stage-ram-payload.py contract:
+#                                  kernel.macho + houji.adt + DarwinBoot.efi +
+#                                  EFI/UniXNU/unixnu.toml, sha256/crc32 record.
+#   * HOUJI_ADT_B64 / HOUJI_DARWINBOOT_GZ_B64  are pinned by --kernel-sha256,
+#                                  adt_sha256 and darwinboot_sha256 inputs.
+#   * pack-uefi.py --ramdisk --payload-in-image keeps the payload inside the
+#     gzip'd kernel Image, so the Android header carries no ramdisk field.
+#
 # This workflow never flashes, never erases, and never invokes fastboot.
 
 on:
@@ -47,9 +60,27 @@ on:
         description: "1 = pass <unixnu>/drivers/DarwinBoot as 4th arg (sets WITH_DARWINBOOT=1)"
         required: false
         default: "0"
+      kernel_run_id:
+        description: "Run id in THIS repo whose artifact carries kernel.macho; empty = stage-1 firmware only"
+        required: false
+        default: ""
+      kernel_sha256:
+        description: Pinned SHA-256 of that artifact's kernel.macho
+        required: false
+        default: "0f8fd174f7be8c9742e2f1239ea0ab8d1f95ea94cbe9a4e7d31e246dbfc4d54c"
+      adt_sha256:
+        description: Pinned SHA-256 of houji.adt supplied in secret HOUJI_ADT_B64
+        required: false
+        default: "7bab402bf218cc320354aedeea217611929dc3d911fe6aaf5abd5632882742d5"
+      darwinboot_sha256:
+        description: Pinned SHA-256 of DarwinBoot.efi supplied in secret HOUJI_DARWINBOOT_GZ_B64
+        required: false
+        default: ""
 
 permissions:
   contents: read
+  # actions/download-artifact needs to read the pinned kernel run's artifact.
+  actions: read
 
 env:
   # build-uefi.sh accepts 0 or 1 only and rejects anything else with exit 2.
@@ -79,6 +110,13 @@ jobs:
         with:
           ref: ${{ inputs.device_ref }}
 
+      - name: Checkout CI tools from this fork's default branch
+        if: ${{ inputs.kernel_run_id != '' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          path: ci-tools
+
       - name: Preflight - required secrets
         env:
           VENDOR: ${{ secrets.HOUJI_VENDOR_PKG_B64 }}
@@ -104,6 +142,69 @@ jobs:
             build-essential uuid-dev acpica-tools git curl jq zip unzip \
             clang lld llvm bison flex libssl-dev pkg-config python3 \
             mtools device-tree-compiler
+
+      - name: Preflight - payload inputs
+        if: ${{ inputs.kernel_run_id != '' }}
+        env:
+          ADT: ${{ secrets.HOUJI_ADT_B64 }}
+          DARWINBOOT: ${{ secrets.HOUJI_DARWINBOOT_GZ_B64 }}
+          DARWINBOOT_SHA: ${{ inputs.darwinboot_sha256 }}
+        run: |
+          rc=0
+          if [ -z "${ADT}" ]; then
+            echo "::error title=Missing HOUJI_ADT_B64::The payload needs the exact houji.adt handed to the kernel; it is supplied base64 in HOUJI_ADT_B64 and pinned by adt_sha256."
+            rc=1
+          fi
+          if [ -z "${DARWINBOOT}" ] || [ -z "${DARWINBOOT_SHA}" ]; then
+            echo "::error title=Missing DarwinBoot::The payload needs the DarwinBoot.efi built from the same UniXNU revision as the kernel; supply it gzip+base64 in HOUJI_DARWINBOOT_GZ_B64 and pin darwinboot_sha256."
+            rc=1
+          fi
+          [ "$rc" -eq 0 ] || exit 1
+
+      - name: Download kernel artifact from pinned run
+        if: ${{ inputs.kernel_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          path: out/kernel-artifact
+          run-id: ${{ inputs.kernel_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Restore kernel, ADT and DarwinBoot (pinned hashes)
+        if: ${{ inputs.kernel_run_id != '' }}
+        env:
+          RUN_ID: ${{ inputs.kernel_run_id }}
+          KERNEL_SHA: ${{ inputs.kernel_sha256 }}
+          ADT_SHA: ${{ inputs.adt_sha256 }}
+          DARWINBOOT_SHA: ${{ inputs.darwinboot_sha256 }}
+          ADT_B64: ${{ secrets.HOUJI_ADT_B64 }}
+          DARWINBOOT_GZ_B64: ${{ secrets.HOUJI_DARWINBOOT_GZ_B64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/payload-inputs
+          kernel=$(find out/kernel-artifact -name kernel.macho -type f -print -quit)
+          test -n "$kernel" || { echo "::error::kernel.macho is missing from run ${RUN_ID}"; find out/kernel-artifact -maxdepth 4 -type f | head -20; exit 1; }
+          got=$(sha256sum "$kernel" | cut -d' ' -f1)
+          test "$got" = "${KERNEL_SHA,,}" || { echo "::error::kernel.macho sha256 $got != pinned ${KERNEL_SHA,,}"; exit 1; }
+          cp "$kernel" out/payload-inputs/kernel.macho
+          printf '%s' "${ADT_B64}" | base64 -d > out/payload-inputs/houji.adt
+          got=$(sha256sum out/payload-inputs/houji.adt | cut -d' ' -f1)
+          test "$got" = "${ADT_SHA,,}" || { echo "::error::houji.adt sha256 $got != pinned ${ADT_SHA,,}"; exit 1; }
+          printf '%s' "${DARWINBOOT_GZ_B64}" | base64 -d | gunzip > out/payload-inputs/DarwinBoot.efi
+          got=$(sha256sum out/payload-inputs/DarwinBoot.efi | cut -d' ' -f1)
+          test "$got" = "${DARWINBOOT_SHA,,}" || { echo "::error::DarwinBoot.efi sha256 $got != pinned ${DARWINBOOT_SHA,,}"; exit 1; }
+          ls -l out/payload-inputs
+
+      - name: Assemble XNU RAM payload (64 MiB HOUJIESP FAT32)
+        if: ${{ inputs.kernel_run_id != '' }}
+        env:
+          KERNEL_SHA: ${{ inputs.kernel_sha256 }}
+        run: |
+          test -f ci-tools/tools/make-houji-payload.py \
+            || { echo "::error::ci-tools/tools/make-houji-payload.py missing (default branch lacks the tool)"; exit 1; }
+          python3 ci-tools/tools/make-houji-payload.py \
+            --inputs out/payload-inputs \
+            --output out/PAYLOAD.img \
+            --kernel-sha256 "${KERNEL_SHA,,}"
 
       - name: Fetch Mu-Silicium
         run: |
@@ -196,7 +297,13 @@ jobs:
 
       - name: Build firmware
         run: |
-          if [ "${WITH_DARWINBOOT}" = "1" ]; then
+          # A payload build binds HoujiRamDiskDxe to out/PAYLOAD.img through
+          # scripts/stage-ram-payload.py and enables WITH_PAYLOAD in the DSC.
+          # DarwinBoot itself travels inside the payload, so the FV stays stage-1.
+          if [ -f out/PAYLOAD.img ]; then
+            HOUJI_RAM_PAYLOAD="$PWD/out/PAYLOAD.img" \
+              bash scripts/build-uefi.sh "$PWD/mu" "$PWD/unixnu" "$PWD/vendor"
+          elif [ "${WITH_DARWINBOOT}" = "1" ]; then
             bash scripts/build-uefi.sh "$PWD/mu" "$PWD/unixnu" "$PWD/vendor" "$PWD/unixnu/drivers/DarwinBoot"
           else
             bash scripts/build-uefi.sh "$PWD/mu" "$PWD/unixnu" "$PWD/vendor"
@@ -216,10 +323,15 @@ jobs:
           # message instead of a traceback if the overlay/Mu tree does not provide it.
           test -f mu/Resources/Scripts/mkbootimg.py \
             || { echo "::error::mu/Resources/Scripts/mkbootimg.py is missing (comes from Mu-Silicium, not the overlay)"; exit 1; }
+          args=()
+          if [ -f out/PAYLOAD.img ]; then
+            args+=(--ramdisk "$PWD/out/PAYLOAD.img" --payload-in-image)
+          fi
           python3 scripts/pack-uefi.py \
             --uefi "$PWD/mu" \
             --dtb out/houji.dtb \
-            --output out/boot-houji-uefi.img
+            --output out/boot-houji-uefi.img \
+            "${args[@]}"
 
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
@@ -230,6 +342,8 @@ jobs:
           path: |
             out/boot-houji-uefi.img
             out/boot-houji-uefi.json
+            out/PAYLOAD.img
+            out/PAYLOAD.json
             out/houji.dtb
             mu/Build/houjiPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
             mu/BootShim/BootShim.bin
