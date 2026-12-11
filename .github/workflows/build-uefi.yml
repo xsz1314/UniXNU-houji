@@ -182,6 +182,16 @@ jobs:
           git -C mu/Mu_Basecore apply --check "$PWD/uefi/patches/mu-basecore-low-allocation.patch"
           git -C mu/Mu_Basecore apply "$PWD/uefi/patches/mu-basecore-low-allocation.patch"
 
+      - name: Build BootShim
+        run: |
+          objcopy=$(command -v llvm-objcopy || command -v llvm-objcopy-18 || true)
+          test -n "$objcopy" || { echo "::error::llvm-objcopy missing (install llvm)"; exit 1; }
+          make -C mu/BootShim CC=clang CFLAGS="--target=aarch64-linux-gnu" \
+            OBJCOPY="$objcopy" FD_BASE=0xA7100000 FD_SIZE=0x300000 REQUIRES_KERNEL_HEADER=1
+          test -f mu/BootShim/BootShim.bin \
+            || { echo "::error::BootShim.bin was not produced"; ls -l mu/BootShim; exit 1; }
+          ls -l mu/BootShim/BootShim.bin
+
       - name: Build firmware
         run: |
           if [ "${WITH_DARWINBOOT}" = "1" ]; then
