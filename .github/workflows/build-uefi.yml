@@ -1,0 +1,223 @@
+name: houji UEFI firmware (stage 1)
+
+# Every step maps to a real file in lonzzi/UniXNU-houji @ d4fb1472c86210303e36f311c07411dd486a753f:
+#   scripts/build-uefi.sh     positional contract: UEFI_ROOT UNIXNU_ROOT VENDOR_ROOT [DARWINBOOT_DIR]
+#                             internally calls scripts/check-uefi.py and scripts/stage-ram-payload.py
+#   scripts/check-uefi.py     hard gate: FD/GOP config, FDF include order, RAM variable emulation,
+#                             OEM provenance (HoujiVendorPkg/EnvDxeEnhanced + manifest.json sha256)
+#   scripts/pack-uefi.py      Android header v4 image + gzip/BootShim/FD/DTB round-trip verification
+#   uefi/Platforms, /Resources  overlay copied onto a Mu-Silicium tree (NOT a full tree)
+#   uefi/patches/bootshim.patch, /mu-basecore-low-allocation.patch
+#
+# Corrections applied after checking the upstream trees (2026-12-11):
+#   * Mu-Silicium lives at Project-Silicium/Mu-Silicium; UniXNU/Mu-Silicium is 404.
+#   * The pinned Mu-Silicium commit 42fe5637 only resolves after submodules are initialised.
+#   * EDK II BaseTools must be compiled once (make -C Mu_Basecore/BaseTools) before `build` exists.
+#   * This workflow runs from the fork's default branch but checks out the pinned device commit,
+#     so the fork does not have to rewrite its default branch to d4fb147.
+#   * A device DTB is ~99 KiB gzipped (~132 KiB base64), over GitHub's 48 KB per-secret limit,
+#     so it is supplied as three gzip/base64 chunks and reassembled here.
+#
+# This workflow never flashes, never erases, and never invokes fastboot.
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_ref:
+        description: Commit of lonzzi/UniXNU-houji to build
+        required: true
+        default: "d4fb1472c86210303e36f311c07411dd486a753f"
+      mu_silicium_repo:
+        description: Mu-Silicium tree to overlay (needs Mu_Basecore, Silicon/Silicium, Platforms)
+        required: true
+        default: https://github.com/Project-Silicium/Mu-Silicium
+      mu_silicium_ref:
+        description: Mu-Silicium commit/tag (port README names 42fe5637)
+        required: true
+        default: "42fe5637"
+      unixnu_repo:
+        description: UniXNU source root (contributes package/ to PACKAGES_PATH)
+        required: true
+        default: https://github.com/UniXNU/UniXNU
+      unixnu_ref:
+        description: UniXNU commit/tag
+        required: true
+        default: main
+      with_darwinboot:
+        description: "1 = pass <unixnu>/drivers/DarwinBoot as 4th arg (sets WITH_DARWINBOOT=1)"
+        required: false
+        default: "0"
+
+permissions:
+  contents: read
+
+env:
+  # build-uefi.sh accepts 0 or 1 only and rejects anything else with exit 2.
+  HOUJI_HIGH_RAM: "0"
+  HOUJI_ROOT_RAM: "0"
+  HOUJI_RAM_PROBE: "0"
+  HOUJI_STORAGE_PROBE: "0"
+  HOUJI_CLOCK_MMIO: "0"
+  HOUJI_UFS_MMIO: "0"
+
+jobs:
+  build:
+    # EDK2 CLANGPDB plus the pinned BaseTools PosixLike wrappers: AArch64 Linux only.
+    runs-on: ubuntu-24.04-arm
+    # Dispatch inputs are routed through env, never interpolated straight into a shell,
+    # so a value containing $(...) cannot be expanded as a command.
+    env:
+      DEVICE_REF: ${{ inputs.device_ref }}
+      MU_REPO: ${{ inputs.mu_silicium_repo }}
+      MU_REF: ${{ inputs.mu_silicium_ref }}
+      UNIXNU_REPO: ${{ inputs.unixnu_repo }}
+      UNIXNU_REF: ${{ inputs.unixnu_ref }}
+      WITH_DARWINBOOT: ${{ inputs.with_darwinboot }}
+    steps:
+      - name: Checkout port tree
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.device_ref }}
+
+      - name: Preflight - required secrets
+        env:
+          VENDOR: ${{ secrets.HOUJI_VENDOR_PKG_B64 }}
+          DTB1: ${{ secrets.HOUJI_DTB_GZ_B64_1 }}
+          DTB2: ${{ secrets.HOUJI_DTB_GZ_B64_2 }}
+          DTB3: ${{ secrets.HOUJI_DTB_GZ_B64_3 }}
+        run: |
+          rc=0
+          if [ -z "${VENDOR}" ]; then
+            echo "::error title=Missing HOUJI_VENDOR_PKG_B64::check-uefi.py requires VENDOR_ROOT/HoujiVendorPkg/EnvDxeEnhanced/EnvDxeEnhanced.efi (AArch64 PE) and VENDOR_ROOT/manifest.json whose 'EnvDxeEnhanced' entry has inputs[0].sha256 equal to that PE. Extract it from your own device's uefi partition read-only backup."
+            rc=1
+          fi
+          if [ -z "${DTB1}" ] || [ -z "${DTB2}" ] || [ -z "${DTB3}" ]; then
+            echo "::error title=Missing HOUJI_DTB_GZ_B64_*::pack-uefi.py needs a DTB captured from YOUR device. It is supplied gzip+base64 in three chunks (HOUJI_DTB_GZ_B64_1..3) because GitHub caps a single secret at 48 KB."
+            rc=1
+          fi
+          [ "$rc" -eq 0 ] || exit 1
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential uuid-dev acpica-tools git curl jq zip unzip \
+            clang lld llvm bison flex libssl-dev pkg-config python3 \
+            mtools dtc
+
+      - name: Fetch Mu-Silicium
+        run: |
+          git clone --filter=blob:none "${MU_REPO}" mu
+          git -C mu checkout "${MU_REF}"
+          git -C mu rev-parse HEAD | tee mu-silicium.rev
+          # Mu_Basecore, Silicon/* and BootShim are submodules; without them `build` fails.
+          git -C mu submodule update --init --recursive --jobs 4
+          for d in Mu_Basecore Silicon/Silicium Silicon/Qualcomm Platforms; do
+            test -d "mu/$d" || { echo "::error::Mu-Silicium checkout is missing $d"; exit 1; }
+          done
+
+      - name: Fetch UniXNU source root
+        run: |
+          git clone --filter=blob:none "${UNIXNU_REPO}" unixnu
+          git -C unixnu checkout "${UNIXNU_REF}"
+          test -d unixnu/package/UniXNUPkg \
+            || { echo "::error::UniXNU checkout has no package/UniXNUPkg directory"; exit 1; }
+
+      - name: Build EDK II BaseTools
+        run: |
+          base="mu/Mu_Basecore/BaseTools"
+          test -d "$base" || { echo "::error::$base missing (submodules not initialised?)"; exit 1; }
+          if [ ! -x "$base/Source/C/bin/GenFv" ]; then
+            make -C "$base" -j"$(nproc)"
+          fi
+          test -x "$base/Source/C/bin/GenFv" \
+            || { echo "::error::BaseTools C tools were not built"; exit 1; }
+
+      - name: Restore OEM vendor package
+        env:
+          VENDOR: ${{ secrets.HOUJI_VENDOR_PKG_B64 }}
+        run: |
+          mkdir -p vendor
+          printf '%s' "${VENDOR}" | base64 -d > /tmp/vendor.tgz
+          tar -xzf /tmp/vendor.tgz -C vendor
+          rm -f /tmp/vendor.tgz
+          test -f vendor/HoujiVendorPkg/EnvDxeEnhanced/EnvDxeEnhanced.efi \
+            || { echo "::error::vendor package lacks HoujiVendorPkg/EnvDxeEnhanced/EnvDxeEnhanced.efi"; exit 1; }
+          test -f vendor/manifest.json \
+            || { echo "::error::vendor package lacks manifest.json"; exit 1; }
+
+      - name: Restore device-captured DTB (gzip, three secret chunks)
+        env:
+          DTB1: ${{ secrets.HOUJI_DTB_GZ_B64_1 }}
+          DTB2: ${{ secrets.HOUJI_DTB_GZ_B64_2 }}
+          DTB3: ${{ secrets.HOUJI_DTB_GZ_B64_3 }}
+        run: |
+          mkdir -p out
+          printf '%s' "${DTB1}${DTB2}${DTB3}" | base64 -d | gunzip > out/houji.dtb
+          python3 - <<'PY'
+          import hashlib, struct, sys
+          raw = open('out/houji.dtb', 'rb').read()
+          if raw[:4] != b'\xd0\x0d\xfe\xed':
+              sys.exit('::error::DTB magic mismatch')
+          if struct.unpack_from('>I', raw, 4)[0] != len(raw):
+              sys.exit('::error::DTB total-size field mismatch')
+          print(f'DTB ok: {len(raw)} bytes sha256={hashlib.sha256(raw).hexdigest()}')
+          PY
+
+      - name: Overlay houji board files onto Mu-Silicium
+        run: |
+          # uefi/ is an overlay: Platforms/ (Xiaomi/houjiPkg) and Resources/ (Configs/houji.toml).
+          cp -a uefi/Platforms/. mu/Platforms/
+          cp -a uefi/Resources/. mu/Resources/
+          test -f mu/Platforms/Xiaomi/houjiPkg/houji.dsc \
+            || { echo "::error::overlay did not place Platforms/Xiaomi/houjiPkg/houji.dsc"; exit 1; }
+          test -f mu/Resources/Configs/houji.toml \
+            || { echo "::error::overlay did not place Resources/Configs/houji.toml"; exit 1; }
+          # BaseTools / BootShim text patches the overlay ships instead of a full tree.
+          # Absolute path required: `git -C mu` makes git resolve relative paths inside mu/.
+          for p in uefi/patches/*.patch; do
+            echo "applying $(basename "$p")"
+            git -C mu apply --check "$PWD/$p"
+            git -C mu apply "$PWD/$p"
+          done
+
+      - name: Build firmware
+        run: |
+          if [ "${WITH_DARWINBOOT}" = "1" ]; then
+            bash scripts/build-uefi.sh "$PWD/mu" "$PWD/unixnu" "$PWD/vendor" "$PWD/unixnu/drivers/DarwinBoot"
+          else
+            bash scripts/build-uefi.sh "$PWD/mu" "$PWD/unixnu" "$PWD/vendor"
+          fi
+
+      - name: Locate build outputs
+        run: |
+          test -f mu/Build/houjiPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd \
+            || { echo "::error::missing FV/SILICIUM_UEFI.fd"; find mu/Build -maxdepth 4 -name '*.fd' 2>/dev/null; exit 1; }
+          test -f mu/BootShim/BootShim.bin \
+            || { echo "::error::missing BootShim/BootShim.bin"; exit 1; }
+          ls -l mu/Build/houjiPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd mu/BootShim/BootShim.bin
+
+      - name: Pack RAM boot image (Android header v4)
+        run: |
+          # pack-uefi.py shells out to <uefi>/Resources/Scripts/mkbootimg.py; fail with a clear
+          # message instead of a traceback if the overlay/Mu tree does not provide it.
+          test -f mu/Resources/Scripts/mkbootimg.py \
+            || { echo "::error::mu/Resources/Scripts/mkbootimg.py is missing (comes from Mu-Silicium, not the overlay)"; exit 1; }
+          python3 scripts/pack-uefi.py \
+            --uefi "$PWD/mu" \
+            --dtb out/houji.dtb \
+            --output out/boot-houji-uefi.img
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-uefi
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            out/boot-houji-uefi.img
+            out/boot-houji-uefi.json
+            out/houji.dtb
+            mu/Build/houjiPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
+            mu/BootShim/BootShim.bin
+            mu-silicium.rev
