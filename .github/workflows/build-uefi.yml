@@ -103,7 +103,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential uuid-dev acpica-tools git curl jq zip unzip \
             clang lld llvm bison flex libssl-dev pkg-config python3 \
-            mtools dtc
+            mtools device-tree-compiler
 
       - name: Fetch Mu-Silicium
         run: |
