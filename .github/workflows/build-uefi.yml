@@ -122,6 +122,8 @@ jobs:
           git -C unixnu checkout "${UNIXNU_REF}"
           test -d unixnu/package/UniXNUPkg \
             || { echo "::error::UniXNU checkout has no package/UniXNUPkg directory"; exit 1; }
+          # WITH_DARWINBOOT=1 needs the DarwinBoot driver source submodule.
+          git -C unixnu submodule update --init drivers/DarwinBoot
 
       - name: Build EDK II BaseTools
         run: |
