@@ -172,7 +172,6 @@ Report (
   CONST UINT8  *Base = (CONST UINT8 *)(UINTN)HOUJI_PANIC_BASE;
   CHAR16       Header[200];
   INTN         Offset;
-  UINTN        Index;
 
   gST->ConOut->EnableCursor (gST->ConOut, FALSE);
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
@@ -196,9 +195,10 @@ Report (
       sizeof (Header),
       L"no panic line in the panic region\r\nfirst 16 bytes: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\r\n"
       L"markers: HOUJI=%lu Darwin=%lu Apple=%lu panic(=%lu\r\n",
-      Base[0], Base[1], Base[2], Base[3], Base[4], Base[5], Base[6], Base[7],
-      Base[8], Base[9], Base[10], Base[11], Base[12], Base[13], Base[14], Base[15],
-      (UINT64)CountOccurrences (Base, HOUJI_PANIC_BYTES, "HOUJI", 5),
+      (UINTN)Base[0], (UINTN)Base[1], (UINTN)Base[2], (UINTN)Base[3],
+      (UINTN)Base[4], (UINTN)Base[5], (UINTN)Base[6], (UINTN)Base[7],
+      (UINTN)Base[8], (UINTN)Base[9], (UINTN)Base[10], (UINTN)Base[11],
+      (UINTN)Base[12], (UINTN)Base[13], (UINTN)Base[14], (UINTN)Base[15],      (UINT64)CountOccurrences (Base, HOUJI_PANIC_BYTES, "HOUJI", 5),
       (UINT64)CountOccurrences (Base, HOUJI_PANIC_BYTES, "Darwin", 6),
       (UINT64)CountOccurrences (Base, HOUJI_PANIC_BYTES, "Apple", 5),
       (UINT64)CountOccurrences (Base, HOUJI_PANIC_BYTES, "panic(", 6)
