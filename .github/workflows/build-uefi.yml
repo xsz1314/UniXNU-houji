@@ -76,6 +76,10 @@ on:
         description: Pinned SHA-256 of DarwinBoot.efi supplied in secret HOUJI_DARWINBOOT_GZ_B64
         required: false
         default: ""
+      panic_peek:
+        description: "1 = inject the HoujiPanicPeek diagnostic driver (prints the previous XNU panic log and parks)"
+        required: false
+        default: "0"
 
 permissions:
   contents: read
@@ -111,7 +115,7 @@ jobs:
           ref: ${{ inputs.device_ref }}
 
       - name: Checkout CI tools from this fork's default branch
-        if: ${{ inputs.kernel_run_id != '' }}
+        if: ${{ inputs.kernel_run_id != '' || inputs.panic_peek == '1' }}
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref_name }}
@@ -284,6 +288,33 @@ jobs:
           git -C mu apply "$PWD/uefi/patches/bootshim.patch"
           git -C mu/Mu_Basecore apply --check "$PWD/uefi/patches/mu-basecore-low-allocation.patch"
           git -C mu/Mu_Basecore apply "$PWD/uefi/patches/mu-basecore-low-allocation.patch"
+
+      - name: Inject panic peek driver
+        if: ${{ inputs.panic_peek == '1' }}
+        run: |
+          # Diagnostic only: the driver is compiled into the FV, prints the
+          # previous XNU panic text from the ADT panic region (0xA7000000) at
+          # ReadyToBoot and parks the CPU so the log can be photographed.
+          src=ci-tools/uefi-extra/houjiPkg/Drivers/HoujiPanicPeek
+          test -d "$src" || { echo "::error::ci-tools/uefi-extra/houjiPkg/Drivers/HoujiPanicPeek is missing"; exit 1; }
+          mkdir -p mu/Platforms/Xiaomi/houjiPkg/Drivers
+          cp -a "$src" mu/Platforms/Xiaomi/houjiPkg/Drivers/
+          inf=houjiPkg/Drivers/HoujiPanicPeek/HoujiPanicPeek.inf
+          # Dispatch before BdsDxe so ReadyToBoot is armed before the boot
+          # manager runs; keep the list idempotent.
+          python3 - "mu/Platforms/Xiaomi/houjiPkg/Include/DXE.inc" "$inf" <<'PY'
+          import sys
+          path, inf = sys.argv[1], sys.argv[2]
+          text = open(path).read()
+          marker = "  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf"
+          assert marker in text, "BdsDxe marker missing from DXE.inc"
+          if ("INF " + inf) not in text:
+              text = text.replace(marker, "  INF " + inf + "\n" + marker, 1)
+              open(path, "w").write(text)
+          PY
+          grep -q "$inf" mu/Platforms/Xiaomi/houjiPkg/houji.dsc \
+            || printf '\n  %s\n' "$inf" >> mu/Platforms/Xiaomi/houjiPkg/houji.dsc
+          grep -n 'HoujiPanicPeek' mu/Platforms/Xiaomi/houjiPkg/Include/DXE.inc mu/Platforms/Xiaomi/houjiPkg/houji.dsc
 
       - name: Build BootShim
         run: |
