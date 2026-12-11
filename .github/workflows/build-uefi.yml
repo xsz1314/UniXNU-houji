@@ -173,13 +173,14 @@ jobs:
             || { echo "::error::overlay did not place Platforms/Xiaomi/houjiPkg/houji.dsc"; exit 1; }
           test -f mu/Resources/Configs/houji.toml \
             || { echo "::error::overlay did not place Resources/Configs/houji.toml"; exit 1; }
-          # BaseTools / BootShim text patches the overlay ships instead of a full tree.
-          # Absolute path required: `git -C mu` makes git resolve relative paths inside mu/.
-          for p in uefi/patches/*.patch; do
-            echo "applying $(basename "$p")"
-            git -C mu apply --check "$PWD/$p"
-            git -C mu apply "$PWD/$p"
-          done
+          # BaseTools / BootShim / MdeModulePkg text patches the overlay ships instead of a full tree.
+          # bootshim.patch targets BootShim/ at the Mu-Silicium root; mu-basecore-low-allocation.patch
+          # targets MdeModulePkg/ which lives inside the Mu_Basecore submodule, so each patch is
+          # applied in its own git tree.  Absolute paths: `git -C` resolves relative paths inside.
+          git -C mu apply --check "$PWD/uefi/patches/bootshim.patch"
+          git -C mu apply "$PWD/uefi/patches/bootshim.patch"
+          git -C mu/Mu_Basecore apply --check "$PWD/uefi/patches/mu-basecore-low-allocation.patch"
+          git -C mu/Mu_Basecore apply "$PWD/uefi/patches/mu-basecore-low-allocation.patch"
 
       - name: Build firmware
         run: |
