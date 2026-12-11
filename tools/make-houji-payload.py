@@ -69,8 +69,11 @@ def require(condition, message):
 
 def check_kernel(data, expected_sha):
     require(len(data) >= 0x1000, 'kernel.macho is too small')
-    require(struct.unpack_from('<III', data) == (0xfeedfacf, 0x0100000c, 2),
-            'kernel.macho is not a plain AArch64 Mach-O executable')
+    magic, cputype, cpusubtype, filetype = struct.unpack_from('<IiiI', data)
+    require((magic, cputype, filetype) == (0xfeedfacf, 0x0100000c, 2),
+            'kernel.macho is not a plain AArch64 Mach-O executable '
+            '(magic 0x%08x cputype 0x%x filetype %d)' % (magic, cputype & 0xffffffff, filetype))
+    require(cpusubtype == 0, 'kernel.macho cpusubtype is %d, not a plain arm64 slice' % cpusubtype)
     digest = sha256(data)
     require(digest == expected_sha.lower(),
             'kernel.macho sha256 %s does not match pinned %s' % (digest, expected_sha.lower()))
