@@ -1,0 +1,204 @@
+/** @file
+  Print the previous XNU panic log from the device-tree panic region.
+
+  The houji kernel mirrors every kprintf byte into the ADT panic region
+  (/pram reg = 0xA7000000, 0x400000; /chosen embedded-panic-log-size = same)
+  and keeps publishing the length in the embedded panic header.  That text
+  survives a reset but the firmware has neither a storage driver nor a USB
+  device stack, so the only way to read it back is the screen.  This driver is
+  an unconditional DXE driver: it arms a ReadyToBoot callback, prints the
+  recovered log, and parks the CPU so the text stays on the panel for a photo.
+
+  It is a diagnostic build only: the boot never reaches the payload.
+**/
+#include <Uefi.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/PrintLib.h>
+#include <Guid/EventGroup.h>
+
+#define HOUJI_PANIC_BASE      0xA7000000ULL
+#define HOUJI_PANIC_BYTES     0x00400000U
+#define HOUJI_LOOK_BACK       768U
+#define HOUJI_LOOK_FORWARD    4608U
+#define HOUJI_COLUMNS         78
+
+STATIC CHAR16  mLine[HOUJI_COLUMNS + 4];
+STATIC UINTN   mColumn;
+STATIC BOOLEAN mDone;
+
+STATIC
+VOID
+FlushLine (
+  VOID
+  )
+{
+  if (mColumn == 0) {
+    return;
+  }
+
+  mLine[mColumn++] = L'\r';
+  mLine[mColumn++] = L'\n';
+  mLine[mColumn]   = L'\0';
+  gST->ConOut->OutputString (gST->ConOut, mLine);
+  mColumn = 0;
+}
+
+STATIC
+VOID
+PutByte (
+  IN CHAR8  Byte
+  )
+{
+  if (Byte == '\r') {
+    return;
+  }
+
+  if (Byte == '\n') {
+    FlushLine ();
+    return;
+  }
+
+  if (mColumn >= HOUJI_COLUMNS) {
+    FlushLine ();
+  }
+
+  mLine[mColumn++] = (Byte >= 0x20 && Byte < 0x7F) ? (CHAR16)Byte : L'.';
+}
+
+STATIC
+INTN
+FindLast (
+  IN CONST UINT8  *Base,
+  IN UINTN        Size,
+  IN CONST CHAR8  *Needle,
+  IN UINTN        NeedleLength
+  )
+{
+  INTN  Index;
+
+  if (Size < NeedleLength) {
+    return -1;
+  }
+
+  for (Index = (INTN)(Size - NeedleLength); Index >= 0; Index--) {
+    if (CompareMem (Base + Index, Needle, NeedleLength) == 0) {
+      return Index;
+    }
+  }
+
+  return -1;
+}
+
+STATIC
+VOID
+Report (
+  VOID
+  )
+{
+  CONST UINT8  *Base = (CONST UINT8 *)(UINTN)HOUJI_PANIC_BASE;
+  CHAR16       Header[160];
+  INTN         Offset;
+  UINTN        Start;
+  UINTN        End;
+  UINTN        Index;
+
+  gST->ConOut->EnableCursor (gST->ConOut, FALSE);
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+  UnicodeSPrint (
+    Header,
+    sizeof (Header),
+    L"\r\nHOUJI PANIC PEEK  base 0x%08lx  size 0x%08lx\r\n\r\n",
+    (UINT64)HOUJI_PANIC_BASE,
+    (UINT64)HOUJI_PANIC_BYTES
+    );
+  gST->ConOut->OutputString (gST->ConOut, Header);
+
+  Offset = FindLast (Base, HOUJI_PANIC_BYTES, "panic(cpu", 9);
+  if (Offset < 0) {
+    Offset = FindLast (Base, HOUJI_PANIC_BYTES, "panic(", 6);
+  }
+
+  if (Offset < 0) {
+    gST->ConOut->OutputString (
+                    gST->ConOut,
+                    L"no panic line found in the panic region\r\nfirst 18 lines of the region:\r\n"
+                    );
+    for (Index = 0; Index < 1500; Index++) {
+      PutByte (Base[Index]);
+    }
+
+    FlushLine ();
+  } else {
+    UnicodeSPrint (Header, sizeof (Header), L"found panic(cpu at offset +0x%lx\r\n\r\n", (UINT64)Offset);
+    gST->ConOut->OutputString (gST->ConOut, Header);
+
+    Start = ((UINTN)Offset > HOUJI_LOOK_BACK) ? (UINTN)Offset - HOUJI_LOOK_BACK : 0;
+    while (Start < (UINTN)Offset && Base[Start] != '\n') {
+      Start++;
+    }
+
+    if (Start < (UINTN)Offset) {
+      Start++;
+    }
+
+    End = (UINTN)Offset + HOUJI_LOOK_FORWARD;
+    if (End > HOUJI_PANIC_BYTES) {
+      End = HOUJI_PANIC_BYTES;
+    }
+
+    for (Index = Start; Index < End; Index++) {
+      PutByte (Base[Index]);
+    }
+
+    FlushLine ();
+  }
+
+  gST->ConOut->OutputString (
+                  gST->ConOut,
+                  L"\r\n--- end of HOUJI PANIC PEEK; hold power+volume-down to reboot ---\r\n"
+                  );
+}
+
+STATIC
+VOID
+EFIAPI
+OnReadyToBoot (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  if (mDone) {
+    return;
+  }
+
+  mDone = TRUE;
+  Report ();
+  gBS->Stall (2000000);
+  CpuDeadLoop ();
+}
+
+EFI_STATUS
+EFIAPI
+HoujiPanicPeekEntry (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  EFI_EVENT   Event;
+  EFI_STATUS  Status;
+
+  (VOID)ImageHandle;
+  (VOID)SystemTable;
+
+  Status = gBS->CreateEventEx (
+                  EVT_NOTIFY_SIGNAL,
+                  TPL_CALLBACK,
+                  OnReadyToBoot,
+                  NULL,
+                  &gEfiEventReadyToBootGuid,
+                  &Event
+                  );
+  return Status;
+}
