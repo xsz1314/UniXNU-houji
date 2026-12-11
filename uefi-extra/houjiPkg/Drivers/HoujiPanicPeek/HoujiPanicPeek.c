@@ -3,13 +3,16 @@
 
   The houji kernel mirrors every kprintf byte into the ADT panic region
   (/pram reg = 0xA7000000, 0x400000; /chosen embedded-panic-log-size = same)
-  and keeps publishing the length in the embedded panic header.  That text
-  survives a reset but the firmware has neither a storage driver nor a USB
-  device stack, so the only way to read it back is the screen.  This driver is
-  an unconditional DXE driver: it arms a ReadyToBoot callback, prints the
-  recovered log, and parks the CPU so the text stays on the panel for a photo.
+  and the panic string itself is appended to the embedded panic header area.
+  That text survives a reset, but the firmware has neither a storage driver nor
+  a USB device stack, so the only read-back channel is the panel.
 
-  It is a diagnostic build only: the boot never reaches the payload.
+  The driver is an unconditional DXE driver: it arms a ReadyToBoot callback.
+  If a panic line is present it prints the message plus a little context and
+  parks the CPU so the text can be photographed; if the region holds no panic
+  line (for example because Android's ramoops console overwrote it), it prints
+  a short status and lets the boot continue so the payload can produce a fresh
+  panic.  Diagnostic build only; it never writes memory or storage.
 **/
 #include <Uefi.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -20,8 +23,8 @@
 
 #define HOUJI_PANIC_BASE      0xA7000000ULL
 #define HOUJI_PANIC_BYTES     0x00400000U
-#define HOUJI_LOOK_BACK       768U
-#define HOUJI_LOOK_FORWARD    4608U
+#define HOUJI_LOOK_BACK       640U
+#define HOUJI_LOOK_FORWARD    1792U
 #define HOUJI_COLUMNS         78
 
 STATIC CHAR16  mLine[HOUJI_COLUMNS + 4];
@@ -92,16 +95,83 @@ FindLast (
 }
 
 STATIC
+UINTN
+CountOccurrences (
+  IN CONST UINT8  *Base,
+  IN UINTN        Size,
+  IN CONST CHAR8  *Needle,
+  IN UINTN        NeedleLength
+  )
+{
+  UINTN  Count;
+  UINTN  Index;
+
+  Count = 0;
+  if (Size < NeedleLength) {
+    return 0;
+  }
+
+  for (Index = 0; Index + NeedleLength <= Size; Index++) {
+    if (CompareMem (Base + Index, Needle, NeedleLength) == 0) {
+      Count++;
+      Index += NeedleLength - 1;
+    }
+  }
+
+  return Count;
+}
+
+STATIC
 VOID
+PrintContext (
+  IN CONST UINT8  *Base,
+  IN UINTN        Offset
+  )
+{
+  UINTN  Start;
+  UINTN  End;
+  UINTN  Index;
+
+  if (Offset < HOUJI_PANIC_BYTES) {
+    gST->ConOut->OutputString (gST->ConOut, L"panic line:\r\n");
+    for (Index = Offset; Index < HOUJI_PANIC_BYTES && Index < Offset + 360 && Base[Index] != '\n'; Index++) {
+      PutByte (Base[Index]);
+    }
+
+    FlushLine ();
+    gST->ConOut->OutputString (gST->ConOut, L"\r\ncontext:\r\n");
+  }
+
+  Start = (Offset > HOUJI_LOOK_BACK) ? Offset - HOUJI_LOOK_BACK : 0;
+  while (Start < Offset && Base[Start] != '\n') {
+    Start++;
+  }
+
+  if (Start < Offset) {
+    Start++;
+  }
+
+  End = Offset + HOUJI_LOOK_FORWARD;
+  if (End > HOUJI_PANIC_BYTES) {
+    End = HOUJI_PANIC_BYTES;
+  }
+
+  for (Index = Start; Index < End; Index++) {
+    PutByte (Base[Index]);
+  }
+
+  FlushLine ();
+}
+
+STATIC
+BOOLEAN
 Report (
   VOID
   )
 {
   CONST UINT8  *Base = (CONST UINT8 *)(UINTN)HOUJI_PANIC_BASE;
-  CHAR16       Header[160];
+  CHAR16       Header[200];
   INTN         Offset;
-  UINTN        Start;
-  UINTN        End;
   UINTN        Index;
 
   gST->ConOut->EnableCursor (gST->ConOut, FALSE);
@@ -121,44 +191,26 @@ Report (
   }
 
   if (Offset < 0) {
-    gST->ConOut->OutputString (
-                    gST->ConOut,
-                    L"no panic line found in the panic region\r\nfirst 18 lines of the region:\r\n"
-                    );
-    for (Index = 0; Index < 1500; Index++) {
-      PutByte (Base[Index]);
-    }
-
-    FlushLine ();
-  } else {
-    UnicodeSPrint (Header, sizeof (Header), L"found panic(cpu at offset +0x%lx\r\n\r\n", (UINT64)Offset);
+    UnicodeSPrint (
+      Header,
+      sizeof (Header),
+      L"no panic line in the panic region\r\nfirst 16 bytes: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\r\n"
+      L"markers: HOUJI=%lu Darwin=%lu Apple=%lu panic(=%lu\r\n",
+      Base[0], Base[1], Base[2], Base[3], Base[4], Base[5], Base[6], Base[7],
+      Base[8], Base[9], Base[10], Base[11], Base[12], Base[13], Base[14], Base[15],
+      (UINT64)CountOccurrences (Base, HOUJI_PANIC_BYTES, "HOUJI", 5),
+      (UINT64)CountOccurrences (Base, HOUJI_PANIC_BYTES, "Darwin", 6),
+      (UINT64)CountOccurrences (Base, HOUJI_PANIC_BYTES, "Apple", 5),
+      (UINT64)CountOccurrences (Base, HOUJI_PANIC_BYTES, "panic(", 6)
+      );
     gST->ConOut->OutputString (gST->ConOut, Header);
-
-    Start = ((UINTN)Offset > HOUJI_LOOK_BACK) ? (UINTN)Offset - HOUJI_LOOK_BACK : 0;
-    while (Start < (UINTN)Offset && Base[Start] != '\n') {
-      Start++;
-    }
-
-    if (Start < (UINTN)Offset) {
-      Start++;
-    }
-
-    End = (UINTN)Offset + HOUJI_LOOK_FORWARD;
-    if (End > HOUJI_PANIC_BYTES) {
-      End = HOUJI_PANIC_BYTES;
-    }
-
-    for (Index = Start; Index < End; Index++) {
-      PutByte (Base[Index]);
-    }
-
-    FlushLine ();
+    return FALSE;
   }
 
-  gST->ConOut->OutputString (
-                  gST->ConOut,
-                  L"\r\n--- end of HOUJI PANIC PEEK; hold power+volume-down to reboot ---\r\n"
-                  );
+  UnicodeSPrint (Header, sizeof (Header), L"found panic(cpu at offset +0x%lx\r\n\r\n", (UINT64)Offset);
+  gST->ConOut->OutputString (gST->ConOut, Header);
+  PrintContext (Base, (UINTN)Offset);
+  return TRUE;
 }
 
 STATIC
@@ -174,9 +226,14 @@ OnReadyToBoot (
   }
 
   mDone = TRUE;
-  Report ();
-  gBS->Stall (2000000);
-  CpuDeadLoop ();
+  if (Report ()) {
+    gST->ConOut->OutputString (
+                    gST->ConOut,
+                    L"\r\n--- end of HOUJI PANIC PEEK; hold power+volume-down to reboot ---\r\n"
+                    );
+    gBS->Stall (2000000);
+    CpuDeadLoop ();
+  }
 }
 
 EFI_STATUS
